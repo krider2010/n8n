@@ -98,10 +98,33 @@ export class LicenseService {
 			if (e instanceof AxiosError) {
 				const error = e as AxiosError<{ message: string }>;
 				const errorMsg = error.response?.data?.message ?? e.message;
-				throw new BadRequestError('Failed to register community edition: ' + errorMsg);
+				const statusCode = error.response?.status;
+
+				// Provide more helpful error messages for server errors
+				let userMessage = errorMsg;
+				if (
+					statusCode === 403 ||
+					statusCode === 500 ||
+					statusCode === 502 ||
+					statusCode === 503 ||
+					statusCode === 504
+				) {
+					userMessage =
+						'The registration server is unable to process your request right now. Please try again later.';
+				} else if (statusCode === 429) {
+					userMessage = 'Too many registration attempts. Please try again later.';
+				}
+
+				this.logger.warn('Failed to register community edition', {
+					statusCode,
+					message: errorMsg,
+				});
+				throw new BadRequestError(userMessage);
 			} else {
 				this.logger.error('Failed to register community edition', { error: ensureError(e) });
-				throw new BadRequestError('Failed to register community edition');
+				throw new BadRequestError(
+					'Unable to connect to the registration server. Please check your internet connection and try again.',
+				);
 			}
 		}
 	}

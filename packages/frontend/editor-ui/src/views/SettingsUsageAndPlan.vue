@@ -74,7 +74,20 @@ const showActivationSuccess = () => {
 };
 
 const showActivationError = (error: Error) => {
-	toast.showError(error, locale.baseText('settings.usageAndPlan.license.activation.error.title'));
+	// Check if it's a duplicate activation error
+	const errorMessage = error.message?.toLowerCase() || '';
+	if (
+		errorMessage.includes('already has a valid entitlement') ||
+		errorMessage.includes('already been used on this instance')
+	) {
+		toast.showMessage({
+			type: 'info',
+			title: locale.baseText('settings.usageAndPlan.license.activation.duplicate.title'),
+			message: locale.baseText('settings.usageAndPlan.license.activation.duplicate.message'),
+		});
+	} else {
+		toast.showError(error, locale.baseText('settings.usageAndPlan.license.activation.error.title'));
+	}
 };
 
 const onLicenseActivation = async () => {
@@ -185,7 +198,21 @@ const openCommunityRegisterModal = () => {
 				</span>
 			</N8nHeading>
 
-			<N8nNotice v-if="isCommunity && canUserRegisterCommunityPlus" class="mt-0" theme="warning">
+			<N8nInfoTip
+				v-if="isCommunityEditionRegistered"
+				:class="$style.registeredNotice"
+				theme="success"
+				type="note"
+				:bold="false"
+			>
+				{{ locale.baseText('settings.usageAndPlan.license.communityRegistered.notice') }}
+			</N8nInfoTip>
+
+			<N8nNotice
+				v-else-if="isCommunity && canUserRegisterCommunityPlus"
+				:class="$style.registeredNotice"
+				theme="warning"
+			>
 				<I18nT keypath="settings.usageAndPlan.callOut" scope="global">
 					<template #link>
 						<N8nButton
@@ -260,6 +287,18 @@ const openCommunityRegisterModal = () => {
 				@opened="onDialogOpened"
 			>
 				<template #default>
+					<N8nInfoTip
+						v-if="isCommunityEditionRegistered"
+						theme="success"
+						:class="$style.alreadyRegisteredInfo"
+						data-test-id="already-registered-info"
+					>
+						<strong>{{
+							locale.baseText('settings.usageAndPlan.license.alreadyRegistered.info')
+						}}</strong>
+						<br />
+						{{ locale.baseText('settings.usageAndPlan.license.alreadyRegistered.helpText') }}
+					</N8nInfoTip>
 					<N8nInput
 						ref="activationKeyInput"
 						v-model="activationKey"
@@ -373,6 +412,15 @@ div[class*='info'] > span > span:last-child {
 	display: flex;
 	align-items: center;
 	margin: 0 0 0 var(--spacing-2xs);
+}
+
+.alreadyRegisteredInfo {
+	margin-bottom: var(--spacing-s);
+}
+
+.registeredNotice {
+	margin-top: var(--spacing-xs);
+	margin-bottom: var(--spacing-m);
 }
 </style>
 
