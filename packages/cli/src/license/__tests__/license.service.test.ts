@@ -137,7 +137,39 @@ describe('LicenseService', () => {
 					instanceUrl: 'http://localhost',
 					licenseType: 'community-registered',
 				}),
-			).rejects.toThrowError('Failed');
+			).rejects.toThrowError('Unable to connect to the registration server');
+			expect(eventService.emit).not.toHaveBeenCalled();
+		});
+
+		test('on 403 error', async () => {
+			const error = new AxiosError('Forbidden');
+			error.response = { status: 403, data: { message: 'Access denied' } } as any;
+			jest.spyOn(axios, 'post').mockRejectedValueOnce(error);
+			await expect(
+				licenseService.registerCommunityEdition({
+					userId: '123',
+					email: 'test@ema.il',
+					instanceId: '123',
+					instanceUrl: 'http://localhost',
+					licenseType: 'community-registered',
+				}),
+			).rejects.toThrowError('The registration server is unable to process your request right now');
+			expect(eventService.emit).not.toHaveBeenCalled();
+		});
+
+		test('on 429 error', async () => {
+			const error = new AxiosError('Too many requests');
+			error.response = { status: 429, data: { message: 'Rate limited' } } as any;
+			jest.spyOn(axios, 'post').mockRejectedValueOnce(error);
+			await expect(
+				licenseService.registerCommunityEdition({
+					userId: '123',
+					email: 'test@ema.il',
+					instanceId: '123',
+					instanceUrl: 'http://localhost',
+					licenseType: 'community-registered',
+				}),
+			).rejects.toThrowError('Too many registration attempts');
 			expect(eventService.emit).not.toHaveBeenCalled();
 		});
 	});

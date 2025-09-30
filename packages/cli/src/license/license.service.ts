@@ -101,7 +101,7 @@ export class LicenseService {
 				const statusCode = error.response?.status;
 
 				// Provide more helpful error messages for server errors
-				let userMessage = errorMsg;
+				let userMessage: string;
 				if (
 					statusCode === 403 ||
 					statusCode === 500 ||
@@ -113,6 +113,13 @@ export class LicenseService {
 						'The registration server is unable to process your request right now. Please try again later.';
 				} else if (statusCode === 429) {
 					userMessage = 'Too many registration attempts. Please try again later.';
+				} else if (!statusCode || !error.response) {
+					// Network error or request setup error (no response from server)
+					userMessage =
+						'Unable to connect to the registration server. Please check your internet connection and try again.';
+				} else {
+					// Other HTTP errors - use the server's message
+					userMessage = errorMsg;
 				}
 
 				this.logger.warn('Failed to register community edition', {
