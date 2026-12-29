@@ -1,5 +1,6 @@
 import type { StartedTestContainer, StartedNetwork } from 'testcontainers';
 
+import type { TestLicenseConfig } from '../helpers/test-license';
 import type { EngineMode } from './engine';
 import type { PostgresTlsOptions } from './postgres';
 import type { RedisAclOptions, RedisTlsOptions } from './redis';
@@ -146,6 +147,12 @@ export interface StackConfig {
 	splitEngineRoles?: boolean;
 	/** Share one temporary storage directory across all n8n containers. */
 	sharedStorage?: boolean;
+	/**
+	 * Opt-in deterministic offline test license injected via a mounted Node `--require` preload.
+	 * Pass `true` for full Enterprise defaults or a `TestLicenseConfig` to pick a plan or override
+	 * individual features/quotas. Disables container reuse and satisfies multi-main license checks.
+	 */
+	testLicense?: boolean | TestLicenseConfig;
 	env?: Record<string, string>;
 	/** Remove these keys after the stack merges the n8n environment. */
 	unsetEnv?: string[];

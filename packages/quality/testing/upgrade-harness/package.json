@@ -1,0 +1,37 @@
+{
+	"name": "@n8n/upgrade-harness",
+	"private": true,
+	"version": "0.1.0",
+	"description": "Layered minor-release and RC upgrade compatibility harness for n8n",
+	"main": "src/index.ts",
+	"scripts": {
+		"test": "vitest run",
+		"test:unit": "vitest run",
+		"test:static": "vitest run src/static",
+		"test:upgrade": "vitest run --config vitest.upgrade.config.ts",
+		"test:liveness": "vitest run --config vitest.upgrade.config.ts src/suites/liveness.upgrade.test.ts",
+		"test:upgrade:corpus": "vitest run --config vitest.upgrade.config.ts src/suites/corpus.upgrade.test.ts",
+		"test:upgrade:integrations": "vitest run --config vitest.upgrade.config.ts src/suites/integrations.upgrade.test.ts",
+		"typecheck": "tsc --noEmit",
+		"format": "biome format --write .",
+		"format:check": "biome ci .",
+		"lint": "oxlint --quiet",
+		"lint:fix": "oxlint --fix"
+	},
+	"license": "LicenseRef-n8n-sustainable-use",
+	"dependencies": {
+		"n8n-containers": "workspace:*",
+		"testcontainers": "catalog:"
+	},
+	"devDependencies": {
+		"@n8n/oxlint-config": "workspace:*",
+		"@n8n/typescript-config": "workspace:*",
+		"@n8n/vitest-config": "workspace:*",
+		"@types/node": "catalog:",
+		"oxlint": "catalog:",
+		"oxlint-tsgolint": "catalog:",
+		"tsx": "catalog:",
+		"typescript": "catalog:typescript",
+		"vitest": "catalog:"
+	}
+}

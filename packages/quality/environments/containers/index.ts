@@ -7,18 +7,29 @@
 
 // Stack orchestration - primary public API
 export { assertCompatibleStackTlsOptions, createN8NStack } from './stack';
-export type { N8NConfig, N8NStack } from './stack';
+export type {
+	N8NConfig,
+	N8NStack,
+	ReplaceN8NOptions,
+	UpgradeClusterOptions,
+	UpgradeClusterStep,
+	UpgradeClusterStrategy,
+} from './stack';
+export type { FileToMount, ServiceName } from './services/types';
 
 export { consumeStartupFailure } from './startup-diagnostics';
 export {
 	buildN8nUrl,
 	resolveN8nNativeHttps,
 	resolveN8nReadinessProbe,
+	startN8NInstance,
 	type N8nInstanceRole,
 	type N8nProtocol,
 	type N8nReadinessProbeConfig,
 	type N8NStartupDiagnostics,
 	type ResolvedN8nNativeHttps,
+	type SingleN8NInstanceResult,
+	type SingleN8NInstanceTarget,
 } from './services/n8n';
 
 // K3s + Helm chart stack - for Kubernetes deployment validation
@@ -94,6 +105,18 @@ export {
 	type RedisClusterSlotRoutingResult,
 	type RedisMovedRedirect,
 } from './services/redis-cluster';
+export {
+	TEST_LICENSE_CONFIG_ENV_VAR,
+	TEST_LICENSE_PRELOAD_CONTAINER_PATH,
+	appendNodeOptionsRequire,
+	buildTestLicensePreloadScript,
+	createTestLicenseMountAndEnv,
+	resolveTestLicenseConfig,
+	type ResolvedTestLicenseConfig,
+	type TestLicenseConfig,
+	type TestLicenseMountAndEnv,
+	type TestLicensePlan,
+} from './helpers/test-license';
 export {
 	CUSTOM_CERTIFICATES_CONTAINER_DIR,
 	createPrivateCa,

@@ -5,6 +5,11 @@ import type { PortWithOptionalBinding, StartedNetwork, StartedTestContainer } fr
 import { GenericContainer, getContainerRuntimeClient } from 'testcontainers';
 
 import { DockerImageNotFoundError } from '../docker-image-not-found-error';
+import {
+	createTestLicenseMountAndEnv,
+	TEST_LICENSE_CONFIG_ENV_VAR,
+	type TestLicenseConfig,
+} from '../helpers/test-license';
 import { CUSTOM_CERTIFICATES_CONTAINER_DIR, prepareCustomCaDir } from '../helpers/tls-certs';
 import {
 	createElapsedLogger,
@@ -144,6 +149,8 @@ export interface N8NInstancesOptions {
 	abortOnContainerExit?: boolean;
 	/** Disable Testcontainers container reuse for these instances. Off by default. */
 	disableReuse?: boolean;
+	/** Opt-in deterministic offline test license injected via mounted Node `--require` preload. */
+	testLicense?: boolean | TestLicenseConfig;
 }
 
 export interface N8NInstancesResult {
@@ -157,6 +164,8 @@ interface ComputedEnvironment {
 	environment: Record<string, string>;
 	/** Env of the engine container. Set only in `container` engine mode. */
 	engineEnvironment?: Record<string, string>;
+	/** Mounted preload hook file when `testLicense` is active. */
+	testLicenseFile?: FileToMount;
 }
 
 function computeEnvironment(options: N8NInstancesOptions): ComputedEnvironment {
@@ -205,11 +214,24 @@ function computeEnvironment(options: N8NInstancesOptions): ComputedEnvironment {
 		applySharedStorageEnv(env, env.N8N_DEFAULT_BINARY_DATA_MODE);
 	}
 
+	const testLicenseSetup = createTestLicenseMountAndEnv(options.testLicense, env.NODE_OPTIONS);
+	if (testLicenseSetup) {
+		env.NODE_OPTIONS = testLicenseSetup.env.NODE_OPTIONS;
+		env[TEST_LICENSE_CONFIG_ENV_VAR] = testLicenseSetup.env[TEST_LICENSE_CONFIG_ENV_VAR];
+	}
+
 	if (isQueueMode) {
 		env.EXECUTIONS_MODE = 'queue';
 
 		if (mains > 1) {
-			if (!process.env.N8N_LICENSE_ACTIVATION_KEY && !process.env.N8N_LICENSE_CERT) {
+			const hasLicense =
+				Boolean(process.env.N8N_LICENSE_ACTIVATION_KEY) ||
+				Boolean(process.env.N8N_LICENSE_CERT) ||
+				Boolean(env.N8N_LICENSE_ACTIVATION_KEY) ||
+				Boolean(env.N8N_LICENSE_CERT) ||
+				Boolean(testLicenseSetup) ||
+				Boolean(env[TEST_LICENSE_CONFIG_ENV_VAR]);
+			if (!hasLicense) {
 				throw new Error(
 					'N8N_LICENSE_ACTIVATION_KEY or N8N_LICENSE_CERT is required for multi-main instances',
 				);
@@ -233,7 +255,11 @@ function computeEnvironment(options: N8NInstancesOptions): ComputedEnvironment {
 		if (engineEnvironment) delete engineEnvironment[key];
 	}
 
-	return { environment: env, engineEnvironment };
+	return {
+		environment: env,
+		engineEnvironment,
+		testLicenseFile: testLicenseSetup?.file,
+	};
 }
 
 export type N8nInstanceRole = 'main' | 'webhook' | 'worker' | 'engine';
@@ -773,18 +799,57 @@ async function createContainer(
 	}
 }
 
-export async function createN8NInstances(
+export interface SingleN8NInstanceTarget {
+	role: 'main' | 'worker' | 'webhook';
+	instanceNumber: number;
+}
+
+export interface SingleN8NInstanceResult {
+	container: StartedTestContainer;
+	environment: Record<string, string>;
+	diagnostics: N8NStartupDiagnostics;
+}
+
+function buildInstanceConfig(
+	options: Pick<N8NInstancesOptions, 'projectName' | 'mains' | 'allocatedPort'>,
+	target: SingleN8NInstanceTarget,
+): InstanceConfig {
+	const { projectName, mains, allocatedPort } = options;
+	const { role, instanceNumber } = target;
+	if (role === 'main') {
+		const name = mains > 1 ? `${projectName}-n8n-main-${instanceNumber}` : `${projectName}-n8n`;
+		return {
+			name,
+			role: 'main',
+			instanceNumber,
+			networkAlias: name,
+			hostPort: instanceNumber === 1 ? allocatedPort : undefined,
+		};
+	}
+	if (role === 'webhook') {
+		const name = `${projectName}-n8n-webhook-${instanceNumber}`;
+		return {
+			name,
+			role: 'webhook',
+			instanceNumber,
+			networkAlias: name,
+		};
+	}
+	return {
+		name: `${projectName}-n8n-worker-${instanceNumber}`,
+		role: 'worker',
+		instanceNumber,
+	};
+}
+
+function buildSharedConfigs(
 	options: N8NInstancesOptions,
-): Promise<N8NInstancesResult> {
+	computed: ComputedEnvironment,
+): Record<InstanceRole, SharedConfig> {
 	const {
-		attemptId,
-		mains,
-		workers,
-		webhooks = 0,
 		unsetEnv,
 		projectName,
 		network,
-		allocatedPort,
 		resourceQuota,
 		workerResourceQuota,
 		webhookResourceQuota,
@@ -803,16 +868,14 @@ export async function createN8NInstances(
 		startupTimeoutMs,
 		abortOnContainerExit,
 		disableReuse,
-		engine,
-		splitEngineRoles = false,
 		engineTlsFiles,
-		reuseEngine = false,
 	} = options;
-
-	const log = createElapsedLogger('n8n-instances');
-	const { environment, engineEnvironment } = computeEnvironment(options);
-	const containers: StartedTestContainer[] = [];
-	const diagnostics: N8NStartupDiagnostics = { attemptId, logs: {}, readinessPayloads: {} };
+	const { environment, engineEnvironment, testLicenseFile } = computed;
+	const effectiveDisableReuse = Boolean(disableReuse || testLicenseFile);
+	const n8nFilesToMount: FileToMount[] = [
+		...(filesToMount ?? []),
+		...(testLicenseFile ? [testLicenseFile] : []),
+	];
 	const withCoverageEnv = (env: Record<string, string>) =>
 		coverageHostDir && !unsetEnv?.includes('NODE_V8_COVERAGE')
 			? { ...env, NODE_V8_COVERAGE: CONTAINER_COVERAGE_DIR }
@@ -825,7 +888,7 @@ export async function createN8NInstances(
 		environment: environmentWithCoverage,
 		network,
 		resourceQuota,
-		filesToMount: [...(filesToMount ?? []), ...(engineTlsFiles?.main ?? [])],
+		filesToMount: [...n8nFilesToMount, ...(engineTlsFiles?.main ?? [])],
 		stackFiles,
 		coverageHostDir,
 		registerContainer,
@@ -839,7 +902,7 @@ export async function createN8NInstances(
 		n8nContainer,
 		startupTimeoutMs,
 		abortOnContainerExit,
-		disableReuse,
+		disableReuse: effectiveDisableReuse,
 	};
 
 	const workerShared: SharedConfig = {
@@ -847,7 +910,7 @@ export async function createN8NInstances(
 		environment: environmentWithCoverage,
 		network,
 		resourceQuota: workerResourceQuota ?? resourceQuota,
-		filesToMount,
+		filesToMount: n8nFilesToMount,
 		stackFiles,
 		coverageHostDir,
 		registerContainer,
@@ -860,7 +923,7 @@ export async function createN8NInstances(
 		n8nContainer,
 		startupTimeoutMs,
 		abortOnContainerExit,
-		disableReuse,
+		disableReuse: effectiveDisableReuse,
 	};
 
 	const webhookShared: SharedConfig = {
@@ -868,7 +931,7 @@ export async function createN8NInstances(
 		environment,
 		network,
 		resourceQuota: webhookResourceQuota ?? resourceQuota,
-		filesToMount,
+		filesToMount: n8nFilesToMount,
 		stackFiles,
 		registerContainer,
 		startupDeadline,
@@ -880,7 +943,7 @@ export async function createN8NInstances(
 		n8nContainer,
 		startupTimeoutMs,
 		abortOnContainerExit,
-		disableReuse,
+		disableReuse: effectiveDisableReuse,
 	};
 
 	const engineShared: SharedConfig = {
@@ -902,42 +965,88 @@ export async function createN8NInstances(
 		disableReuse,
 	};
 
-	const sharedByRole: Record<InstanceRole, SharedConfig> = {
+	return {
 		main: mainShared,
 		webhook: webhookShared,
 		worker: workerShared,
 		engine: engineShared,
 	};
+}
+
+/**
+ * Start a single named n8n instance (`main`, `worker`, or `webhook`) using the exact same
+ * environment, mounts, ports, and network alias resolution as `createN8NInstances`.
+ * Used by rolling cluster upgrades to replace processes one by one.
+ */
+export async function startN8NInstance(
+	options: N8NInstancesOptions,
+	target: SingleN8NInstanceTarget,
+): Promise<SingleN8NInstanceResult> {
+	const log = createElapsedLogger('n8n-instances');
+	const computed = computeEnvironment(options);
+	const sharedByRole = buildSharedConfigs(options, computed);
+	const diagnostics: N8NStartupDiagnostics = {
+		attemptId: options.attemptId,
+		logs: {},
+		readinessPayloads: {},
+	};
+	const instance = buildInstanceConfig(options, target);
+	options.startupDeadline.throwIfAborted();
+
+	try {
+		log(`Starting ${instance.role} ${instance.instanceNumber}: ${instance.name}`);
+		const result = await createContainer(instance, sharedByRole[instance.role], diagnostics);
+		diagnostics.logs[instance.name] = result.getLogs();
+		diagnostics.readinessPayloads[instance.name] = result.getLastReadinessBody();
+		log(`${instance.role} ${instance.instanceNumber} ready`);
+		return {
+			container: result.container,
+			environment: computed.environment,
+			diagnostics,
+		};
+	} catch (error: unknown) {
+		const message =
+			error instanceof Error ? error.message : `n8n instance failed to start: ${String(error)}`;
+		throw new N8NStartupError(message, diagnostics, error);
+	}
+}
+
+export async function createN8NInstances(
+	options: N8NInstancesOptions,
+): Promise<N8NInstancesResult> {
+	const {
+		attemptId,
+		mains,
+		workers,
+		webhooks = 0,
+		projectName,
+		engine,
+		splitEngineRoles = false,
+		reuseEngine = false,
+	} = options;
+
+	const log = createElapsedLogger('n8n-instances');
+	const computed = computeEnvironment(options);
+	const { environment } = computed;
+	const sharedByRole = buildSharedConfigs(options, computed);
+	const containers: StartedTestContainer[] = [];
+	const diagnostics: N8NStartupDiagnostics = { attemptId, logs: {}, readinessPayloads: {} };
 
 	const instances: InstanceConfig[] = [
-		...Array.from({ length: mains }, (_, i): InstanceConfig => {
-			const num = i + 1;
-			const name = mains > 1 ? `${projectName}-n8n-main-${num}` : `${projectName}-n8n`;
-			return {
-				name,
-				role: 'main',
-				instanceNumber: num,
-				networkAlias: name,
-				hostPort: num === 1 ? allocatedPort : undefined,
-			};
-		}),
-		...Array.from({ length: webhooks }, (_, i): InstanceConfig => {
-			const num = i + 1;
-			const name = `${projectName}-n8n-webhook-${num}`;
-			return {
-				name,
-				role: 'webhook',
-				instanceNumber: num,
-				networkAlias: name,
-			};
-		}),
+		...Array.from(
+			{ length: mains },
+			(_, i): InstanceConfig =>
+				buildInstanceConfig(options, { role: 'main', instanceNumber: i + 1 }),
+		),
+		...Array.from(
+			{ length: webhooks },
+			(_, i): InstanceConfig =>
+				buildInstanceConfig(options, { role: 'webhook', instanceNumber: i + 1 }),
+		),
 		...Array.from(
 			{ length: workers },
-			(_, i): InstanceConfig => ({
-				name: `${projectName}-n8n-worker-${i + 1}`,
-				role: 'worker',
-				instanceNumber: i + 1,
-			}),
+			(_, i): InstanceConfig =>
+				buildInstanceConfig(options, { role: 'worker', instanceNumber: i + 1 }),
 		),
 		...(engine === 'container' && !reuseEngine
 			? engineContainers(projectName, splitEngineRoles).map(

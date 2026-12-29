@@ -25,9 +25,11 @@ import {
 	createN8NInstances,
 	N8NStartupError,
 	resolveN8nNativeHttps,
+	startN8NInstance,
 	type N8NInstancesResult,
 	type N8nProtocol,
 	type N8NStartupDiagnostics,
+	type SingleN8NInstanceTarget,
 } from './services/n8n';
 import { resolvePostgresTlsOptions, type PostgresHelper } from './services/postgres';
 import { resolveRedisAclOptions, resolveRedisTlsOptions } from './services/redis';
@@ -81,6 +83,38 @@ export interface ReplaceN8NOptions {
 	mountCustomCaCerts?: boolean;
 }
 
+export type UpgradeClusterStrategy = 'cold' | 'rolling';
+
+export interface UpgradeClusterStep {
+	strategy: UpgradeClusterStrategy;
+	phase: 'stopping' | 'stopped' | 'starting' | 'ready' | 'complete';
+	role?: 'main' | 'worker' | 'webhook';
+	containerName?: string;
+	instanceNumber?: number;
+	image: string;
+}
+
+export interface UpgradeClusterOptions {
+	/** The n8n image the upgraded cluster instances boot. */
+	image: string;
+	/**
+	 * Upgrade strategy: `'cold'` (default) stops all n8n containers then recreates them;
+	 * `'rolling'` swaps `main-1` first, then remaining mains, workers, and webhooks one by one.
+	 */
+	strategy?: UpgradeClusterStrategy;
+	/** Merged over the stack's original user env. */
+	env?: Record<string, string>;
+	/** Abort readiness polling immediately if a replacement container exits during startup. Off by default. */
+	abortOnContainerExit?: boolean;
+	/**
+	 * Keep the stack's `/opt/custom-certificates` bind mount on upgraded containers.
+	 * Defaults to `true`. Set `false` to boot upgraded containers without custom CA certificates.
+	 */
+	mountCustomCaCerts?: boolean;
+	/** Optional callback emitted between upgrade stages so tests can assert live traffic / failover mid-upgrade. */
+	onStep?: (step: UpgradeClusterStep) => void | Promise<void>;
+}
+
 export interface N8NStack {
 	attemptId: string;
 	/** Includes the trailing slash when the stack serves n8n under a subpath. */
@@ -108,6 +142,12 @@ export interface N8NStack {
 	 * a single main without a load balancer.
 	 */
 	replaceN8N: (options: ReplaceN8NOptions) => Promise<void>;
+	/**
+	 * Upgrades all n8n processes in the stack (single-main, queue mode, or multi-main)
+	 * to `options.image` using either `'cold'` (default) or `'rolling'` strategy while
+	 * preserving service containers, network aliases, Caddy LB routing, and refreshed URLs.
+	 */
+	upgradeCluster: (options: UpgradeClusterOptions) => Promise<void>;
 	/** The database engine v2 writes to. Present only when the stack runs engine v2. */
 	engineDatabase?: PostgresHelper;
 	/** Private-CA HTTPS target. Present only when `tlsProxy` is enabled. */
@@ -386,6 +426,7 @@ export async function createN8NStack(config: N8NConfig = {}): Promise<N8NStack> 
 		engine,
 		splitEngineRoles,
 		sharedStorage,
+		testLicense,
 		env = {},
 		unsetEnv,
 		files: stackFiles,
@@ -725,6 +766,7 @@ export async function createN8NStack(config: N8NConfig = {}): Promise<N8NStack> 
 				n8nContainer,
 				startupTimeoutMs,
 				abortOnContainerExit,
+				testLicense,
 			});
 			startupDeadline.throwIfAborted();
 			telemetry.finishStage();
@@ -803,31 +845,53 @@ export async function createN8NStack(config: N8NConfig = {}): Promise<N8NStack> 
 		// alias and are what other containers (workers running a node) must dial.
 		const mainUrls: string[] = [];
 		const internalMainUrls: string[] = [];
-		for (let i = 1; i <= mains; i++) {
-			const mainNameSuffix = mains > 1 ? `-n8n-main-${i}` : '-n8n';
-			const mainName = `${uniqueProjectName}${mainNameSuffix}`;
-			const mainContainer = n8nContainers.find((c) => c.getName().replace(/^\//, '') === mainName);
-			if (mainContainer) {
-				const mainPort = mainContainer.getMappedPort(5678);
-				mainUrls.push(buildN8nUrl(n8nProtocol, 'localhost', mainPort));
-				internalMainUrls.push(buildN8nUrl(n8nProtocol, mainName, 5678));
+		const processUrls: N8NProcessUrl[] = [];
+
+		const refreshProcessUrls = () => {
+			const nextMainUrls: string[] = [];
+			const nextInternalMainUrls: string[] = [];
+			for (let i = 1; i <= mains; i++) {
+				const mainNameSuffix = mains > 1 ? `-n8n-main-${i}` : '-n8n';
+				const mainName = `${uniqueProjectName}${mainNameSuffix}`;
+				const mainContainer = n8nContainers.find(
+					(c) => c.getName().replace(/^\//, '') === mainName,
+				);
+				if (mainContainer) {
+					const mainPort = mainContainer.getMappedPort(5678);
+					nextMainUrls.push(buildN8nUrl(n8nProtocol, 'localhost', mainPort));
+					nextInternalMainUrls.push(buildN8nUrl(n8nProtocol, mainName, 5678));
+				}
 			}
-		}
+			mainUrls.splice(0, mainUrls.length, ...nextMainUrls);
+			internalMainUrls.splice(0, internalMainUrls.length, ...nextInternalMainUrls);
+
+			const nextProcessUrls: N8NProcessUrl[] = [];
+			for (const container of n8nContainers) {
+				const name = container.getName().replace(/^\//, '');
+				const role = n8nProcessRole(name, uniqueProjectName);
+				if (role) {
+					const roleProtocol = role === 'worker' ? 'http' : n8nProtocol;
+					nextProcessUrls.push({
+						role,
+						name,
+						url: buildN8nUrl(roleProtocol, 'localhost', container.getMappedPort(5678)),
+					});
+				}
+			}
+			processUrls.splice(0, processUrls.length, ...nextProcessUrls);
+		};
+		refreshProcessUrls();
 		log(`Direct main URLs: ${mainUrls.join(', ')}`);
 
-		const processUrls: N8NProcessUrl[] = [];
-		for (const container of n8nContainers) {
-			const name = container.getName().replace(/^\//, '');
-			const role = n8nProcessRole(name, uniqueProjectName);
-			if (role) {
-				const roleProtocol = role === 'worker' ? 'http' : n8nProtocol;
-				processUrls.push({
-					role,
-					name,
-					url: buildN8nUrl(roleProtocol, 'localhost', container.getMappedPort(5678)),
-				});
-			}
-		}
+		const stopAndUntrackN8NContainer = async (container: StartedTestContainer): Promise<void> => {
+			await container.stop();
+			resources.untrackContainer(container);
+			const allIndex = containers.indexOf(container);
+			if (allIndex !== -1) containers.splice(allIndex, 1);
+			const n8nIndex = n8nContainers.indexOf(container);
+			if (n8nIndex !== -1) n8nContainers.splice(n8nIndex, 1);
+			storageContainers.delete(container);
+		};
 
 		// Run verification hooks (e.g. keycloak connectivity check)
 		const mainContainers = n8nContainers.filter(
@@ -954,13 +1018,7 @@ export async function createN8NStack(config: N8NConfig = {}): Promise<N8NStack> 
 					(c) => c.getName().replace(/^\//, '') === `${uniqueProjectName}-n8n`,
 				);
 				if (current) {
-					await current.stop();
-					resources.untrackContainer(current);
-					const allIndex = containers.indexOf(current);
-					if (allIndex !== -1) containers.splice(allIndex, 1);
-					const n8nIndex = n8nContainers.indexOf(current);
-					if (n8nIndex !== -1) n8nContainers.splice(n8nIndex, 1);
-					storageContainers.delete(current);
+					await stopAndUntrackN8NContainer(current);
 				}
 				const keepCustomCaCerts = options.mountCustomCaCerts ?? true;
 				const endAcquisition = resources.beginAcquisition();
@@ -1003,9 +1061,210 @@ export async function createN8NStack(config: N8NConfig = {}): Promise<N8NStack> 
 						startupTimeoutMs,
 						abortOnContainerExit: options.abortOnContainerExit,
 						disableReuse: true,
+						testLicense,
 					});
+					refreshProcessUrls();
 				} finally {
 					replacementDeadline.dispose();
+					endAcquisition();
+				}
+			},
+			async upgradeCluster(options: UpgradeClusterOptions): Promise<void> {
+				const strategy: UpgradeClusterStrategy = options.strategy ?? 'cold';
+				const upgradeUserEnv = { ...env, ...options.env };
+				assertReplacementN8nProtocol(n8nProtocol, { ...environment, ...upgradeUserEnv }, unsetEnv);
+				const keepCustomCaCerts = options.mountCustomCaCerts ?? true;
+				const endAcquisition = resources.beginAcquisition();
+				const upgradeDeadline = new StartupDeadline(startupDeadlineMs);
+
+				const containerNameForTarget = (target: SingleN8NInstanceTarget): string => {
+					if (target.role === 'main') {
+						return mains > 1
+							? `${uniqueProjectName}-n8n-main-${target.instanceNumber}`
+							: `${uniqueProjectName}-n8n`;
+					}
+					return `${uniqueProjectName}-n8n-${target.role}-${target.instanceNumber}`;
+				};
+
+				const buildUpgradeInstanceOptions = () => ({
+					attemptId: telemetry.attemptId,
+					mains,
+					workers,
+					webhooks,
+					projectName: uniqueProjectName,
+					network,
+					serviceEnvironment: environment,
+					userEnvironment: upgradeUserEnv,
+					unsetEnv,
+					usePostgres,
+					engine,
+					splitEngineRoles,
+					engineAuthSecret,
+					engineTlsFiles,
+					reuseEngine: true,
+					baseUrl: needsLoadBalancer ? undefined : baseUrl,
+					allocatedPort: needsLoadBalancer ? undefined : allocatedMainPort,
+					resourceQuota,
+					workerResourceQuota,
+					webhookResourceQuota,
+					filesToMount,
+					stackFiles,
+					coverageHostDir,
+					registerContainer: registerN8NContainer,
+					startupDeadline: upgradeDeadline,
+					image: options.image,
+					userHomeHostDir,
+					binaryDataHostDir,
+					customCertificatesHostDir: keepCustomCaCerts ? customCertificatesHostDir : undefined,
+					customCaCerts: keepCustomCaCerts ? customCaCerts : undefined,
+					user,
+					n8nContainer,
+					startupTimeoutMs,
+					abortOnContainerExit: options.abortOnContainerExit,
+					disableReuse: true,
+					testLicense,
+				});
+
+				const findRunningN8N = (name: string) =>
+					n8nContainers.find((c) => c.getName().replace(/^\//, '') === name);
+
+				try {
+					if (strategy === 'cold') {
+						const stopTargets: SingleN8NInstanceTarget[] = [
+							...Array.from(
+								{ length: webhooks },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'webhook',
+									instanceNumber: i + 1,
+								}),
+							),
+							...Array.from(
+								{ length: workers },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'worker',
+									instanceNumber: i + 1,
+								}),
+							),
+							...Array.from(
+								{ length: mains },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'main',
+									instanceNumber: mains - i,
+								}),
+							),
+						];
+
+						for (const target of stopTargets) {
+							const containerName = containerNameForTarget(target);
+							const current = findRunningN8N(containerName);
+							if (!current) continue;
+							await options.onStep?.({
+								strategy,
+								phase: 'stopping',
+								role: target.role,
+								containerName,
+								instanceNumber: target.instanceNumber,
+								image: options.image,
+							});
+							await stopAndUntrackN8NContainer(current);
+							await options.onStep?.({
+								strategy,
+								phase: 'stopped',
+								role: target.role,
+								containerName,
+								instanceNumber: target.instanceNumber,
+								image: options.image,
+							});
+						}
+
+						await options.onStep?.({ strategy, phase: 'starting', image: options.image });
+						await createN8NInstances(buildUpgradeInstanceOptions());
+						refreshProcessUrls();
+						await options.onStep?.({ strategy, phase: 'ready', image: options.image });
+					} else {
+						// Rolling upgrade: swap main-1 first (migrations + readiness), then remaining mains,
+						// then workers one by one, then webhooks one by one.
+						const rollingTargets: SingleN8NInstanceTarget[] = [
+							...Array.from(
+								{ length: mains },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'main',
+									instanceNumber: i + 1,
+								}),
+							),
+							...Array.from(
+								{ length: workers },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'worker',
+									instanceNumber: i + 1,
+								}),
+							),
+							...Array.from(
+								{ length: webhooks },
+								(_, i): SingleN8NInstanceTarget => ({
+									role: 'webhook',
+									instanceNumber: i + 1,
+								}),
+							),
+						];
+						const upgradeOptions = buildUpgradeInstanceOptions();
+
+						for (const target of rollingTargets) {
+							const containerName = containerNameForTarget(target);
+							const current = findRunningN8N(containerName);
+							if (current) {
+								await options.onStep?.({
+									strategy,
+									phase: 'stopping',
+									role: target.role,
+									containerName,
+									instanceNumber: target.instanceNumber,
+									image: options.image,
+								});
+								await stopAndUntrackN8NContainer(current);
+								await options.onStep?.({
+									strategy,
+									phase: 'stopped',
+									role: target.role,
+									containerName,
+									instanceNumber: target.instanceNumber,
+									image: options.image,
+								});
+							}
+
+							await options.onStep?.({
+								strategy,
+								phase: 'starting',
+								role: target.role,
+								containerName,
+								instanceNumber: target.instanceNumber,
+								image: options.image,
+							});
+							await startN8NInstance(upgradeOptions, target);
+							refreshProcessUrls();
+							await options.onStep?.({
+								strategy,
+								phase: 'ready',
+								role: target.role,
+								containerName,
+								instanceNumber: target.instanceNumber,
+								image: options.image,
+							});
+						}
+					}
+
+					if (lbResult) {
+						await pollContainerHttpEndpoint(
+							lbResult.container,
+							new URL('healthz/readiness', baseUrl).pathname,
+							upgradeDeadline.remainingMs,
+							upgradeDeadline.signal,
+						);
+					}
+
+					await options.onStep?.({ strategy, phase: 'complete', image: options.image });
+				} finally {
+					upgradeDeadline.dispose();
 					endAcquisition();
 				}
 			},

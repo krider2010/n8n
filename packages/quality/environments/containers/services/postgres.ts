@@ -271,6 +271,25 @@ export const postgres: Service<PostgresResult> = {
 				'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;',
 			]);
 
+			const requestedSchema = ctx?.config.env?.DB_POSTGRESDB_SCHEMA?.trim();
+			if (requestedSchema && requestedSchema !== 'public') {
+				assertValidDatabaseIdentifier(requestedSchema);
+				const schemaRes = await container.exec([
+					'psql',
+					'-U',
+					container.getUsername(),
+					'-d',
+					container.getDatabase(),
+					'-c',
+					`CREATE SCHEMA IF NOT EXISTS "${requestedSchema}";`,
+				]);
+				if (schemaRes.exitCode !== 0) {
+					throw new Error(
+						`Failed to create PostgreSQL schema "${requestedSchema}": ${schemaRes.output}`,
+					);
+				}
+			}
+
 			if (ctx?.config.engine === 'in-process') await createEngineDatabase(container);
 
 			return {
@@ -354,12 +373,44 @@ async function createEngineDatabase(container: StartedPostgreSqlContainer): Prom
 	throw new Error(`Failed to create the engine database: ${created.output}`);
 }
 
+const DATABASE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9_]+$/;
+
+function assertValidDatabaseIdentifier(database: string): void {
+	if (!DATABASE_IDENTIFIER_PATTERN.test(database)) {
+		throw new Error(
+			`Invalid PostgreSQL database identifier "${database}": expected /^[a-zA-Z0-9_]+$/`,
+		);
+	}
+}
+
 /** Runs introspection SQL via `psql` inside the container. */
 export class PostgresHelper {
 	constructor(
 		private readonly container: StartedTestContainer,
 		private readonly meta: PostgresMeta,
 	) {}
+
+	/** Primary database name configured for this PostgreSQL container. */
+	get databaseName(): string {
+		return this.meta.database;
+	}
+
+	/** Container-network PostgreSQL connection details (usable from n8n nodes inside the stack). */
+	get connectionInfo(): {
+		host: string;
+		port: number;
+		database: string;
+		user: string;
+		password: string;
+	} {
+		return {
+			host: HOSTNAME,
+			port: POSTGRES_PORT,
+			database: this.meta.database,
+			user: this.meta.username,
+			password: this.meta.password,
+		};
+	}
 
 	/** Run an arbitrary SQL statement and return the raw psql output. */
 	async exec(sql: string): Promise<string> {
@@ -391,6 +442,77 @@ export class PostgresHelper {
 		// The caller gets no rows back, so a failure has no other way to show.
 		if (result.exitCode !== 0) {
 			throw new Error(`Failed to empty the engine database: ${result.output}`);
+		}
+	}
+
+	/** Terminate all active backend connections to `database` (excluding the current session). */
+	async terminateConnections(database: string): Promise<void> {
+		assertValidDatabaseIdentifier(database);
+		await this.runMaintenanceSql(
+			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid();`,
+			`Failed to terminate connections to database "${database}"`,
+		);
+	}
+
+	/**
+	 * Clone `sourceDatabase` into a new `targetDatabase` using PostgreSQL `WITH TEMPLATE`.
+	 * Terminates active connections to `sourceDatabase` first so template cloning succeeds.
+	 */
+	/** Create a non-default PostgreSQL schema idempotently (supports GHC-7095 custom-schema migration testing). */
+	async ensureSchema(schema: string, database: string = this.meta.database): Promise<void> {
+		assertValidDatabaseIdentifier(schema);
+		assertValidDatabaseIdentifier(database);
+		const result = await this.container.exec([
+			'psql',
+			'-U',
+			this.meta.username,
+			'-d',
+			database,
+			'-c',
+			`CREATE SCHEMA IF NOT EXISTS "${schema}";`,
+		]);
+		if (result.exitCode !== 0) {
+			throw new Error(`Failed to create schema "${schema}" in "${database}": ${result.output}`);
+		}
+	}
+
+	async cloneDatabase(sourceDatabase: string, targetDatabase: string): Promise<void> {
+		assertValidDatabaseIdentifier(sourceDatabase);
+		assertValidDatabaseIdentifier(targetDatabase);
+		if (sourceDatabase === targetDatabase) {
+			throw new Error(`Cannot clone database "${sourceDatabase}" onto itself`);
+		}
+		await this.terminateConnections(sourceDatabase);
+		await this.runMaintenanceSql(
+			`CREATE DATABASE "${targetDatabase}" WITH TEMPLATE "${sourceDatabase}";`,
+			`Failed to clone database "${sourceDatabase}" to "${targetDatabase}"`,
+		);
+	}
+
+	/** Terminate active connections to `database` and drop it if it exists. */
+	async dropDatabase(database: string): Promise<void> {
+		assertValidDatabaseIdentifier(database);
+		await this.terminateConnections(database);
+		await this.runMaintenanceSql(
+			`DROP DATABASE IF EXISTS "${database}";`,
+			`Failed to drop database "${database}"`,
+		);
+	}
+
+	private async runMaintenanceSql(sql: string, errorPrefix: string): Promise<void> {
+		const result = await this.container.exec([
+			'psql',
+			'-U',
+			this.meta.username,
+			'-d',
+			'postgres',
+			'-v',
+			'ON_ERROR_STOP=1',
+			'-c',
+			sql,
+		]);
+		if (result.exitCode !== 0) {
+			throw new Error(`${errorPrefix}: ${result.output}`);
 		}
 	}
 

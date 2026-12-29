@@ -9,11 +9,15 @@ import {
 } from 'testcontainers';
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 
+import {
+	TEST_LICENSE_CONFIG_ENV_VAR,
+	TEST_LICENSE_PRELOAD_CONTAINER_PATH,
+} from '../helpers/test-license';
 import { createPrivateCa, CUSTOM_CERTIFICATES_CONTAINER_DIR } from '../helpers/tls-certs';
 import * as containerUtils from '../helpers/utils';
 import { ENGINE_SHARED_STORAGE_PATH } from '../services/engine';
 import { createN8NInstances } from '../services/n8n';
-import { createN8NStack, type N8NConfig, type N8NStack } from '../stack';
+import { createN8NStack, type N8NConfig, type N8NStack, type UpgradeClusterStep } from '../stack';
 import { StartupDeadline } from '../startup-deadline';
 
 const projectName = 'test-stack';
@@ -35,6 +39,7 @@ type BindMounts = Parameters<GenericContainer['withBindMounts']>[0];
 const built = new Map<
 	string,
 	{
+		image: string;
 		environment: Record<string, string>;
 		files: Parameters<GenericContainer['withCopyContentToContainer']>[0];
 		bindMounts: BindMounts;
@@ -47,6 +52,7 @@ const built = new Map<
 let stack: N8NStack | undefined;
 let nextContainerId = 0;
 const started = new Map<string, StartedTestContainer>();
+const lifecycleEvents: string[] = [];
 const imageExists = vi.fn();
 
 function startedContainer(name: string): StartedTestContainer {
@@ -63,7 +69,9 @@ function startedContainer(name: string): StartedTestContainer {
 					? '-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----'
 					: '',
 		})),
-		stop: vi.fn().mockResolvedValue(undefined),
+		stop: vi.fn().mockImplementation(async () => {
+			lifecycleEvents.push(`stop:${name}`);
+		}),
 	} as unknown as StartedTestContainer;
 	started.set(name, container);
 	return container;
@@ -81,7 +89,10 @@ vi.mock('testcontainers', async (importOriginal) => {
 
 		override async start(): Promise<StartedTestContainer> {
 			const name = this.createOpts.name!;
+			const image = this.imageName.string;
+			lifecycleEvents.push(`start:${name}:${image}`);
 			built.set(name, {
+				image,
 				environment: this.environment,
 				files: this.contentsToCopy,
 				bindMounts: this.bindMounts,
@@ -133,6 +144,7 @@ beforeEach(() => {
 	built.clear();
 	nextContainerId = 0;
 	started.clear();
+	lifecycleEvents.length = 0;
 	imageExists.mockReset().mockResolvedValue(true);
 	vi.stubEnv('QA_METRICS_WEBHOOK_URL', '');
 	vi.stubEnv('CONTAINER_TELEMETRY_VERBOSE', '0');
@@ -548,4 +560,275 @@ test('starts one engine container per role with split engine roles, and none whe
 	built.clear();
 	await createN8NInstances({ ...options, reuseEngine: true });
 	expect(engines()).toEqual([]);
+});
+
+test('wires testLicense preload, env, reuse=false, and allows multi-main without external license env vars', async () => {
+	vi.stubEnv('N8N_LICENSE_ACTIVATION_KEY', '');
+	vi.stubEnv('N8N_LICENSE_CERT', '');
+
+	await startStack({
+		mains: 2,
+		workers: 1,
+		webhooks: 1,
+		env: { NODE_OPTIONS: '--max-old-space-size=2048' },
+		testLicense: {
+			plan: 'pro',
+			features: { 'feat:customUpgradeFlag': true, 'feat:sharing': false },
+			quotas: { 'quota:users': 42 },
+		},
+	});
+
+	const clusterNames = [
+		`${projectName}-n8n-main-1`,
+		`${projectName}-n8n-main-2`,
+		`${projectName}-n8n-worker-1`,
+		`${projectName}-n8n-webhook-1`,
+	];
+	for (const name of clusterNames) {
+		const instance = built.get(name)!;
+		expect(instance.reuse).toBe(false);
+		expect(instance.environment.NODE_OPTIONS).toBe(
+			`--max-old-space-size=2048 --require ${TEST_LICENSE_PRELOAD_CONTAINER_PATH}`,
+		);
+		const parsedConfig = JSON.parse(instance.environment[TEST_LICENSE_CONFIG_ENV_VAR]) as {
+			plan: string;
+			features: Record<string, boolean>;
+			quotas: Record<string, number>;
+		};
+		expect(parsedConfig.plan).toBe('pro');
+		expect(parsedConfig.features['feat:customUpgradeFlag']).toBe(true);
+		expect(parsedConfig.features['feat:sharing']).toBe(false);
+		expect(parsedConfig.quotas['quota:users']).toBe(42);
+		expect(instance.files).toContainEqual(
+			expect.objectContaining({
+				target: TEST_LICENSE_PRELOAD_CONTAINER_PATH,
+				content: expect.stringContaining('@n8n_io/license-sdk'),
+			}),
+		);
+	}
+});
+
+test('still requires external license env vars for multi-main when testLicense is not enabled', async () => {
+	vi.stubEnv('N8N_LICENSE_ACTIVATION_KEY', '');
+	vi.stubEnv('N8N_LICENSE_CERT', '');
+
+	await expect(startStack({ mains: 2, workers: 1 })).rejects.toThrow(
+		/N8N_LICENSE_ACTIVATION_KEY or N8N_LICENSE_CERT is required for multi-main instances/,
+	);
+});
+
+test('upgradeCluster cold strategy stops all n8n containers before recreating them across multi-main queue topology', async () => {
+	vi.stubEnv('N8N_LICENSE_ACTIVATION_KEY', '');
+	vi.stubEnv('N8N_LICENSE_CERT', '');
+
+	const activeStack = await startStack({
+		image: 'n8nio/n8n:1.100.0',
+		mains: 2,
+		workers: 1,
+		webhooks: 1,
+		testLicense: true,
+		env: { INITIAL_FLAG: 'keep-me', OVERRIDE_ME: 'old' },
+	});
+	const mailpitContainer = started.get(`${projectName}-mailpit`)!;
+	const caddyContainer = started.get(caddy)!;
+	const initialContainers = [
+		started.get(`${projectName}-n8n-main-1`)!,
+		started.get(`${projectName}-n8n-main-2`)!,
+		started.get(`${projectName}-n8n-worker-1`)!,
+		started.get(`${projectName}-n8n-webhook-1`)!,
+	];
+
+	const pollSpy = vi.mocked(containerUtils.pollContainerHttpEndpoint);
+	pollSpy.mockClear();
+	built.clear();
+	lifecycleEvents.length = 0;
+
+	const steps: UpgradeClusterStep[] = [];
+	await activeStack.upgradeCluster({
+		image: 'n8nio/n8n:1.101.0',
+		env: { OVERRIDE_ME: 'new', EXTRA_UPGRADE_VAR: 'enabled' },
+		onStep: (step) => {
+			steps.push(step);
+		},
+	});
+
+	// All stops happen in webhook -> worker -> main-2 -> main-1 order before any new n8n container starts.
+	expect(lifecycleEvents.slice(0, 4)).toEqual([
+		`stop:${projectName}-n8n-webhook-1`,
+		`stop:${projectName}-n8n-worker-1`,
+		`stop:${projectName}-n8n-main-2`,
+		`stop:${projectName}-n8n-main-1`,
+	]);
+	const starts = lifecycleEvents.slice(4);
+	expect(starts).toHaveLength(4);
+	expect(starts[0]).toBe(`start:${projectName}-n8n-main-1:n8nio/n8n:1.101.0`);
+	expect(new Set(starts)).toEqual(
+		new Set([
+			`start:${projectName}-n8n-main-1:n8nio/n8n:1.101.0`,
+			`start:${projectName}-n8n-main-2:n8nio/n8n:1.101.0`,
+			`start:${projectName}-n8n-worker-1:n8nio/n8n:1.101.0`,
+			`start:${projectName}-n8n-webhook-1:n8nio/n8n:1.101.0`,
+		]),
+	);
+
+	// Services and Caddy LB remain untouched, and LB readiness is re-polled.
+	expect(mailpitContainer.stop).not.toHaveBeenCalled();
+	expect(caddyContainer.stop).not.toHaveBeenCalled();
+	expect(pollSpy).toHaveBeenCalledTimes(1);
+	expect(pollSpy).toHaveBeenCalledWith(
+		caddyContainer,
+		'/healthz/readiness',
+		expect.any(Number),
+		expect.any(AbortSignal),
+	);
+
+	// Upgraded containers have new image, merged env, testLicense preserved, and reuse disabled.
+	for (const name of [
+		`${projectName}-n8n-main-1`,
+		`${projectName}-n8n-main-2`,
+		`${projectName}-n8n-worker-1`,
+		`${projectName}-n8n-webhook-1`,
+	]) {
+		const instance = built.get(name)!;
+		expect(instance.image).toBe('n8nio/n8n:1.101.0');
+		expect(instance.reuse).toBe(false);
+		expect(instance.environment).toMatchObject({
+			INITIAL_FLAG: 'keep-me',
+			OVERRIDE_ME: 'new',
+			EXTRA_UPGRADE_VAR: 'enabled',
+		});
+		expect(instance.environment.NODE_OPTIONS).toContain(TEST_LICENSE_PRELOAD_CONTAINER_PATH);
+	}
+
+	expect(steps.map((s) => `${s.strategy}:${s.phase}:${s.containerName ?? 'cluster'}`)).toEqual([
+		`cold:stopping:${projectName}-n8n-webhook-1`,
+		`cold:stopped:${projectName}-n8n-webhook-1`,
+		`cold:stopping:${projectName}-n8n-worker-1`,
+		`cold:stopped:${projectName}-n8n-worker-1`,
+		`cold:stopping:${projectName}-n8n-main-2`,
+		`cold:stopped:${projectName}-n8n-main-2`,
+		`cold:stopping:${projectName}-n8n-main-1`,
+		`cold:stopped:${projectName}-n8n-main-1`,
+		'cold:starting:cluster',
+		'cold:ready:cluster',
+		'cold:complete:cluster',
+	]);
+
+	expect(activeStack.mainUrls).toHaveLength(2);
+	expect(activeStack.internalMainUrls).toEqual([
+		`http://${projectName}-n8n-main-1:5678`,
+		`http://${projectName}-n8n-main-2:5678`,
+	]);
+	expect(activeStack.processUrls).toHaveLength(4);
+
+	const upgradedContainers = [
+		started.get(`${projectName}-n8n-main-1`)!,
+		started.get(`${projectName}-n8n-main-2`)!,
+		started.get(`${projectName}-n8n-worker-1`)!,
+		started.get(`${projectName}-n8n-webhook-1`)!,
+	];
+	await activeStack.stop();
+	stack = undefined;
+	for (const c of initialContainers) expect(c.stop).toHaveBeenCalledTimes(1);
+	for (const c of upgradedContainers) expect(c.stop).toHaveBeenCalledTimes(1);
+});
+
+test('upgradeCluster rolling strategy swaps main-1, remaining mains, workers, then webhooks one by one', async () => {
+	vi.stubEnv('N8N_LICENSE_ACTIVATION_KEY', '');
+	vi.stubEnv('N8N_LICENSE_CERT', '');
+
+	const ca = createPrivateCa();
+	onTestFinished(() => ca.cleanup());
+
+	const activeStack = await startStack({
+		image: 'n8nio/n8n:1.100.0',
+		mains: 2,
+		workers: 1,
+		webhooks: 1,
+		testLicense: true,
+		customCaCerts: [ca.caCertPem],
+	});
+	const initialMain2 = started.get(`${projectName}-n8n-main-2`)!;
+	const caddyContainer = started.get(caddy)!;
+	const pollSpy = vi.mocked(containerUtils.pollContainerHttpEndpoint);
+	pollSpy.mockClear();
+	built.clear();
+	lifecycleEvents.length = 0;
+
+	let main2StillRunningWhenMain1Ready = false;
+	const steps: UpgradeClusterStep[] = [];
+	await activeStack.upgradeCluster({
+		strategy: 'rolling',
+		image: 'n8nio/n8n:1.102.0',
+		mountCustomCaCerts: false,
+		env: { ROLLING_MARKER: 'v2' },
+		onStep: (step) => {
+			steps.push(step);
+			if (step.phase === 'ready' && step.containerName === `${projectName}-n8n-main-1`) {
+				main2StillRunningWhenMain1Ready = vi.mocked(initialMain2.stop).mock.calls.length === 0;
+			}
+		},
+	});
+
+	expect(main2StillRunningWhenMain1Ready).toBe(true);
+	expect(lifecycleEvents).toEqual([
+		`stop:${projectName}-n8n-main-1`,
+		`start:${projectName}-n8n-main-1:n8nio/n8n:1.102.0`,
+		`stop:${projectName}-n8n-main-2`,
+		`start:${projectName}-n8n-main-2:n8nio/n8n:1.102.0`,
+		`stop:${projectName}-n8n-worker-1`,
+		`start:${projectName}-n8n-worker-1:n8nio/n8n:1.102.0`,
+		`stop:${projectName}-n8n-webhook-1`,
+		`start:${projectName}-n8n-webhook-1:n8nio/n8n:1.102.0`,
+	]);
+
+	for (const name of [
+		`${projectName}-n8n-main-1`,
+		`${projectName}-n8n-main-2`,
+		`${projectName}-n8n-worker-1`,
+		`${projectName}-n8n-webhook-1`,
+	]) {
+		const instance = built.get(name)!;
+		expect(instance.image).toBe('n8nio/n8n:1.102.0');
+		expect(instance.reuse).toBe(false);
+		expect(instance.bindMounts).toEqual([]);
+		expect(instance.environment.ROLLING_MARKER).toBe('v2');
+	}
+
+	expect(steps.at(-1)).toEqual({
+		strategy: 'rolling',
+		phase: 'complete',
+		image: 'n8nio/n8n:1.102.0',
+	});
+	expect(caddyContainer.stop).not.toHaveBeenCalled();
+	expect(pollSpy).toHaveBeenCalledTimes(1);
+});
+
+test('upgradeCluster supports single-main stacks for both cold and rolling strategies', async () => {
+	const activeStack = await startStack({
+		services: [],
+		image: 'n8nio/n8n:1.100.0',
+		testLicense: true,
+	});
+	const initialMain = started.get(main)!;
+
+	built.clear();
+	lifecycleEvents.length = 0;
+	await activeStack.upgradeCluster({ image: 'n8nio/n8n:1.101.0' });
+	const coldMain = started.get(main)!;
+	expect(lifecycleEvents).toEqual([`stop:${main}`, `start:${main}:n8nio/n8n:1.101.0`]);
+	expect(built.get(main)?.image).toBe('n8nio/n8n:1.101.0');
+
+	built.clear();
+	lifecycleEvents.length = 0;
+	await activeStack.upgradeCluster({ strategy: 'rolling', image: 'n8nio/n8n:1.102.0' });
+	const rollingMain = started.get(main)!;
+	expect(lifecycleEvents).toEqual([`stop:${main}`, `start:${main}:n8nio/n8n:1.102.0`]);
+	expect(built.get(main)?.image).toBe('n8nio/n8n:1.102.0');
+
+	await activeStack.stop();
+	stack = undefined;
+	expect(initialMain.stop).toHaveBeenCalledTimes(1);
+	expect(coldMain.stop).toHaveBeenCalledTimes(1);
+	expect(rollingMain.stop).toHaveBeenCalledTimes(1);
 });
