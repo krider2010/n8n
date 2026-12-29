@@ -104,7 +104,7 @@ export function extractIntegrationServices(ctx?: TwinWorldContext): IntegrationS
 	const services = ctx?.services;
 	const results = ctx?.serviceResults;
 
-	if (services?.mailpit) {
+	if (results?.mailpit && services?.mailpit) {
 		const mp = services.mailpit;
 		handles.mailpit = {
 			smtpHost: mp.smtpHost,
@@ -122,7 +122,7 @@ export function extractIntegrationServices(ctx?: TwinWorldContext): IntegrationS
 		};
 	}
 
-	if (services?.localstack) {
+	if (results?.localstack && services?.localstack) {
 		const ls = services.localstack;
 		const meta = (
 			results?.localstack as
@@ -150,7 +150,7 @@ export function extractIntegrationServices(ctx?: TwinWorldContext): IntegrationS
 		};
 	}
 
-	if (services?.kafka) {
+	if (results?.kafka && services?.kafka) {
 		const kf = services.kafka;
 		const meta = (results?.kafka as { meta?: { internalBroker?: string } } | undefined)?.meta;
 		handles.kafka = {
@@ -162,7 +162,7 @@ export function extractIntegrationServices(ctx?: TwinWorldContext): IntegrationS
 		};
 	}
 
-	if (services?.keycloak) {
+	if (results?.keycloak && services?.keycloak) {
 		const kc = services.keycloak;
 		handles.keycloak = {
 			internalDiscoveryUrl: kc.internalDiscoveryUrl,
@@ -441,7 +441,7 @@ export class ExternalServicesUpgradeSuite {
 				);
 				workflowId = wf.id;
 				await client.activateWorkflow(wf.id);
-				await handles.kafka.waitForConsumerGroup(groupId, this.asyncTimeoutMs);
+				await handles.kafka.waitForConsumerGroup(groupId, Math.max(this.asyncTimeoutMs, 45_000));
 				await handles.kafka.publish(topic, { phase: 'baseline', prefix: this.prefix });
 				const count = await waitForExecutionCountAtLeast(client, wf.id, 1, this.asyncTimeoutMs);
 				if (count < 1) {
@@ -511,6 +511,59 @@ export class ExternalServicesUpgradeSuite {
 		const handles = this.resolveHandles(ctx);
 		const outcomes: CheckOutcome[] = [];
 
+		// 0. Keycloak: verify OIDC SSO configuration persistence BEFORE any invite test
+		// (because active SSO login intentionally disables email invitations in n8n).
+		if (seed.keycloak && handles.keycloak) {
+			if (!seed.keycloak.baselineSupported) {
+				outcomes.push({
+					name: 'integration:keycloak-oidc-continuity',
+					passed: true,
+					detail: `Skipped: baseline unavailable (${seed.keycloak.baselineNote ?? 'unknown'})`,
+				});
+			} else {
+				try {
+					const getRes = await client.rawRequest<{
+						data?: { clientId?: string; discoveryEndpoint?: string; loginEnabled?: boolean };
+						clientId?: string;
+						discoveryEndpoint?: string;
+						loginEnabled?: boolean;
+					}>('/rest/sso/oidc/config', { method: 'GET' });
+					const payload = getRes.data?.data ?? getRes.data;
+					const persisted =
+						getRes.ok &&
+						payload?.clientId === seed.keycloak.clientId &&
+						payload?.discoveryEndpoint === seed.keycloak.discoveryEndpoint &&
+						payload?.loginEnabled === true;
+
+					if (!persisted) {
+						outcomes.push({
+							name: 'integration:keycloak-oidc-continuity',
+							passed: false,
+							detail: `OIDC config did not survive upgrade (HTTP ${getRes.status}): ${getRes.rawText.slice(0, 180)}`,
+						});
+					} else {
+						const testRes = await client.rawRequest('/rest/sso/oidc/config/test', {
+							method: 'POST',
+							json: { discoveryEndpoint: seed.keycloak.discoveryEndpoint },
+						});
+						outcomes.push({
+							name: 'integration:keycloak-oidc-continuity',
+							passed: testRes.ok,
+							detail: testRes.ok
+								? 'OIDC SSO config survived upgrade and Keycloak discovery endpoint test passed'
+								: `OIDC discovery test failed post-upgrade (HTTP ${testRes.status}): ${testRes.rawText.slice(0, 160)}`,
+						});
+					}
+				} catch (error) {
+					outcomes.push({
+						name: 'integration:keycloak-oidc-continuity',
+						passed: false,
+						detail: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+		}
+
 		// 1. Mailpit: SMTP node send + n8n built-in IAM invite email
 		if (seed.mailpit && handles.mailpit) {
 			if (!seed.mailpit.baselineSupported) {
@@ -547,9 +600,23 @@ export class ExternalServicesUpgradeSuite {
 				}
 			}
 
-			// n8n's own SMTP invite delivery check (independent of node baseline)
+			// n8n's own SMTP invite delivery check (temporarily pause OIDC login when both
+			// Keycloak and Mailpit run in the same instance, since active SSO blocks invites).
 			const inviteEmail = `invite-${seed.prefix}-${world}@example.test`;
+			const pauseOidcForInvite = Boolean(seed.keycloak?.baselineSupported && handles.keycloak);
 			try {
+				if (pauseOidcForInvite && seed.keycloak && handles.keycloak) {
+					await client.rawRequest('/rest/sso/oidc/config', {
+						method: 'POST',
+						json: {
+							clientId: seed.keycloak.clientId,
+							clientSecret: handles.keycloak.clientSecret,
+							discoveryEndpoint: seed.keycloak.discoveryEndpoint,
+							loginEnabled: false,
+							prompt: 'select_account',
+						},
+					});
+				}
 				await client.inviteUsers([{ email: inviteEmail, role: 'global:member' }]);
 				await handles.mailpit.waitForMessage(
 					{ to: inviteEmail },
@@ -566,6 +633,21 @@ export class ExternalServicesUpgradeSuite {
 					passed: false,
 					detail: error instanceof Error ? error.message : String(error),
 				});
+			} finally {
+				if (pauseOidcForInvite && seed.keycloak && handles.keycloak) {
+					await client
+						.rawRequest('/rest/sso/oidc/config', {
+							method: 'POST',
+							json: {
+								clientId: seed.keycloak.clientId,
+								clientSecret: handles.keycloak.clientSecret,
+								discoveryEndpoint: seed.keycloak.discoveryEndpoint,
+								loginEnabled: true,
+								prompt: 'select_account',
+							},
+						})
+						.catch(() => {});
+				}
 			}
 		}
 
@@ -673,7 +755,11 @@ export class ExternalServicesUpgradeSuite {
 				});
 			} else {
 				try {
-					await handles.kafka.waitForConsumerGroup(seed.kafka.groupId, this.asyncTimeoutMs);
+					// Allow Kafka to expire the stopped baseline container's consumer session and complete rebalance.
+					await handles.kafka.waitForConsumerGroup(
+						seed.kafka.groupId,
+						Math.max(this.asyncTimeoutMs, 45_000),
+					);
 					const beforeExecs = (await client.listExecutions(seed.kafka.workflowId, 25)).filter(
 						(e) => e.status === 'success',
 					).length;
@@ -701,58 +787,6 @@ export class ExternalServicesUpgradeSuite {
 				} catch (error) {
 					outcomes.push({
 						name: 'integration:kafka-trigger-liveness',
-						passed: false,
-						detail: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
-		}
-
-		// 5. Keycloak: OIDC SSO configuration persistence & live discovery endpoint check
-		if (seed.keycloak && handles.keycloak) {
-			if (!seed.keycloak.baselineSupported) {
-				outcomes.push({
-					name: 'integration:keycloak-oidc-continuity',
-					passed: true,
-					detail: `Skipped: baseline unavailable (${seed.keycloak.baselineNote ?? 'unknown'})`,
-				});
-			} else {
-				try {
-					const getRes = await client.rawRequest<{
-						data?: { clientId?: string; discoveryEndpoint?: string; loginEnabled?: boolean };
-						clientId?: string;
-						discoveryEndpoint?: string;
-						loginEnabled?: boolean;
-					}>('/rest/sso/oidc/config', { method: 'GET' });
-					const payload = getRes.data?.data ?? getRes.data;
-					const persisted =
-						getRes.ok &&
-						payload?.clientId === seed.keycloak.clientId &&
-						payload?.discoveryEndpoint === seed.keycloak.discoveryEndpoint &&
-						payload?.loginEnabled === true;
-
-					if (!persisted) {
-						outcomes.push({
-							name: 'integration:keycloak-oidc-continuity',
-							passed: false,
-							detail: `OIDC config did not survive upgrade (HTTP ${getRes.status}): ${getRes.rawText.slice(0, 180)}`,
-						});
-					} else {
-						const testRes = await client.rawRequest('/rest/sso/oidc/config/test', {
-							method: 'POST',
-							json: { discoveryEndpoint: seed.keycloak.discoveryEndpoint },
-						});
-						outcomes.push({
-							name: 'integration:keycloak-oidc-continuity',
-							passed: testRes.ok,
-							detail: testRes.ok
-								? 'OIDC SSO config survived upgrade and Keycloak discovery endpoint test passed'
-								: `OIDC discovery test failed post-upgrade (HTTP ${testRes.status}): ${testRes.rawText.slice(0, 160)}`,
-						});
-					}
-				} catch (error) {
-					outcomes.push({
-						name: 'integration:keycloak-oidc-continuity',
 						passed: false,
 						detail: error instanceof Error ? error.message : String(error),
 					});

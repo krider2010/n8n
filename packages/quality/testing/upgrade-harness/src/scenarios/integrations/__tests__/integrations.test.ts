@@ -9,6 +9,7 @@ import type {
 } from '../../../client/types';
 import {
 	ALL_INTEGRATIONS,
+	extractIntegrationServices,
 	ExternalServicesUpgradeSuite,
 	type IntegrationServiceHandles,
 	LITELLM_EXPECTED_MOCK_REPLY,
@@ -208,6 +209,11 @@ function createFakeIntegrationHarness(
 			return { id: `proj-${++seq}`, name };
 		},
 		async inviteUsers(invites) {
+			if (oidcConfig?.loginEnabled === true) {
+				throw new Error(
+					'POST /rest/invitations failed (400): SSO is enabled, so users are managed by the Identity Provider and cannot be added through invites',
+				);
+			}
 			for (const inv of invites) {
 				inbox.push({ to: inv.email, subject: 'You were invited to n8n', text: 'invite link' });
 			}
@@ -321,5 +327,33 @@ describe('Nightly External-Service & Enterprise Integration Oracles', () => {
 		expect(byName.get('integration:litellm-langchain-chat')?.passed).toBe(false);
 		expect(byName.get('integration:kafka-trigger-liveness')?.passed).toBe(false);
 		expect(byName.get('integration:keycloak-oidc-continuity')?.passed).toBe(false);
+	});
+
+	it('does not trigger lazy service proxy getters for unstarted services in extractIntegrationServices', () => {
+		const servicesProxy = new Proxy(
+			{},
+			{
+				get(_target, prop) {
+					if (prop === 'kafka') {
+						return {
+							createTopic: async () => {},
+							waitForConsumerGroup: async () => {},
+							publish: async () => {},
+						};
+					}
+					throw new Error(`${String(prop)} service not found in context`);
+				},
+			},
+		);
+		const handles = extractIntegrationServices({
+			baseUrl: 'http://127.0.0.1:5678',
+			postgres: { host: 'localhost', port: 5432, database: 'n8n', user: 'n8n', password: 'n8n' },
+			services: servicesProxy as never,
+			serviceResults: { kafka: { meta: { internalBroker: 'kafka:9092' } } } as never,
+		});
+		expect(handles.kafka?.internalBroker).toBe('kafka:9092');
+		expect(handles.mailpit).toBeUndefined();
+		expect(handles.localstack).toBeUndefined();
+		expect(handles.keycloak).toBeUndefined();
 	});
 });

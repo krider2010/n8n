@@ -286,6 +286,9 @@ export function buildKafkaTriggerWorkflow(
 					options: {
 						jsonParseMessage: true,
 						fromBeginning: true,
+						sessionTimeout: 10000,
+						heartbeatInterval: 2000,
+						rebalanceTimeout: 10000,
 					},
 				},
 			},

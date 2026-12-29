@@ -37,7 +37,7 @@ describe.skipIf(!runConfig)(
 			);
 
 			expect(report.regressions, JSON.stringify(report, null, 2)).toEqual([]);
-			expect(report.overallVerdict).toBe('PASS');
+			expect(report.overallVerdict, JSON.stringify(report, null, 2)).toBe('PASS');
 		});
 	},
 );
